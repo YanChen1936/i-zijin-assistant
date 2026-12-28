@@ -1,0 +1,20 @@
+# 编译产物
+*.exe
+*.pdb
+*.obj
+*.tmp
+CSC*.TMP
+build/
+bin/
+obj/
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+
+# 运行时数据（万一有人把 LOCALAPPDATA 拷进去了）
+settings.bin
+activity.log
+status.txt
