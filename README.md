@@ -44,9 +44,20 @@
 | 连接正常 | 四个探测地址都通 |
 | 需要检查 | 出错了，看日志 |
 
-点标题栏的“−”只是最小化，后台认证继续跑。点“×”或 Alt+F4 才是真退出，会连当前那轮后台任务一起停掉。
+点标题栏的“−”是最小化，点“×”或 Alt+F4 是收起界面：这两种情况后台认证都继续跑，托盘图标一直在。要真正退出用托盘右键的“退出”，或者界面上的“停止自动认证”（后者会把开机自启项一起清掉）。
 
-关窗口不影响开机自启的设置，下次登录 Windows 还是会起来。想彻底关掉得点“停止自动认证”，那个会把自启项一起清掉。
+## 托盘图标
+
+后台跑起来之后托盘常驻一个图标，就是程序自己的 IZ 标，右下角一个小圆点表示当前状态：
+
+| 圆点 | 状态 |
+| --- | --- |
+| 灰 | 等待连接 |
+| 黄 | 正在连接 / 正在认证 / 等待认证入口 |
+| 绿 | 连接正常 |
+| 红 | 需要检查 |
+
+数据来源就是 `status.txt`，界面和托盘读的是同一份。鼠标悬停显示状态原文，双击打开界面。右键菜单四项：打开界面、打开认证页面、停止自动认证、退出。
 
 ## 账号密码存在哪
 
@@ -73,6 +84,14 @@
 
 界面上那个勾选框的状态另外存一份在 `HKCU\Software\i-Zijin Assistant` 的 `AutoStartEnabled` 里。这样即使快捷方式被清掉了，程序也知道你上次是不是想开着它。
 
+## 启动兜底
+
+150% 缩放（`HKCU\Control Panel\Desktop\WindowMetrics` 里 `AppliedDPI=144`）的机器上踩过一个坑：WPF 初始化字体缓存时拿 `windir` 拼路径，`windir` 是空的时候就抛 `System.UriFormatException`，一路 `TypeInitializationException` 传到 `Window..ctor`，进程以 `0xe0434352` 退出。表现就是双击没反应、开机也看不到任何东西。
+
+现在 `Main` 第一件事调 `EnsureRuntimeEnvironment()`：`windir` / `SystemRoot` 缺失就按 `SpecialFolder.Windows` 补上，`%LOCALAPPDATA%\FontCache` 不存在就建出来。
+
+外面还包了一层：界面初始化出任何异常都写进 `activity.log`，并降级成带托盘的后台模式继续跑，不再出现“启动即静默退出”。
+
 ## 单实例
 
 界面用 `Local\IZijinAssistant.Ui` 互斥量。已经开着一个的时候再双击，不会冒出第二个窗口，而是把原来那个窗口拉到前台，新进程直接退出（退出码 0）。后台认证进程用 `--background` 跑，互斥量独立，双开也只留一个。
@@ -84,26 +103,32 @@
 ```powershell
 $ref = "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
 & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
-  /target:winexe `
+  /nologo /noconfig /target:winexe `
   /out:"i-Zijin-Assistant.exe" `
   /win32icon:izijin-icon.ico `
-  /r:"$ref\PresentationFramework.dll" `
-  /r:"$ref\PresentationCore.dll" `
+  /r:"$ref\System.dll" `
+  /r:"$ref\System.Core.dll" `
+  /r:"$ref\System.Security.dll" `
   /r:"$ref\WindowsBase.dll" `
+  /r:"$ref\PresentationCore.dll" `
+  /r:"$ref\PresentationFramework.dll" `
   /r:"$ref\System.Xaml.dll" `
+  /r:"$ref\System.Drawing.dll" `
+  /r:"$ref\System.Windows.Forms.dll" `
   iZijinAssistant.cs
 ```
 
-出来的 exe 大概 50 KB，图标是 `/win32icon` 嵌进去的，漏了这个参数 exe 就成了空白默认图标。
+出来大概 56 KB。两个参数不能漏：`/win32icon` 漏了 exe 就成了空白默认图标；`/noconfig` 漏了会和 `csc.rsp` 里的默认引用撞成 CS1703。
 
-`System.Drawing` 别加进去，`csc` 默认已经引了，重复引用会报 CS1703。
+托盘用的是 WinForms 的 `NotifyIcon`，所以 `System.Drawing` 和 `System.Windows.Forms` 必须显式引进来，和 WPF 混用没问题。
 
 `build.ps1` 里就是这个命令，省得每次敲一长串。
 
 ## 命令行参数
 
 - 不带参数：正常开界面
-- `--background`：不弹窗，只跑后台认证，开机自启走的是这条
+- `--background`：不弹窗，只跑后台认证并常驻托盘，开机自启走的是这条
+- `--no-tray`：连托盘也不建，纯后台。排查问题时用
 - `--render <状态名> <输出路径>`：把某个状态的窗口渲染成 PNG，双倍分辨率。`docs/` 里那些截图就是这么出来的
 - `--diagnose`：只读体检。跑一遍探测，把结论和证据写到 `%LOCALAPPDATA%\i-Zijin Assistant\diagnose.txt`，不认证、不改网络状态，顺手校一次自启
 
@@ -113,7 +138,7 @@ $ref = "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFram
 - `netsh wlan connect` 要网卡和驱动支持，虚拟网卡、部分 USB 网卡会失败
 - 断网时段写死在工作日 23:00–06:00，周末和节假日不区分。学校规则变了得改代码
 - 一个程序只认一个 SSID，没做多套配置
-- 托盘图标是手画的，不太好看
+- 托盘的状态点是代码画的，不好看；图标本身用的是 exe 里嵌的那张
 - 真正的「掉线→自动认证成功」只在门户页面上验证过：入口识别、会话建立、`loginToken` 重试、响应解析都是拿假账号实测的，真实断网时段还没赶上。不成功时界面会直接显示门户返回的原话，`diagnose.txt` 和 `activity.log` 里有完整探测证据
 
 ## 免责

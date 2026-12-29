@@ -21,12 +21,14 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Drawing = System.Drawing;
+using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("i-Zijin Campus Assistant")]
 [assembly: AssemblyProduct("i-Zijin 校园网自动认证")]
 [assembly: AssemblyDescription("Single-file Windows desktop app for i-Zijin network authentication")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 
 namespace IZijinAssistant
 {
@@ -38,12 +40,14 @@ namespace IZijinAssistant
         [STAThread]
         private static void Main(string[] args)
         {
+            EnsureRuntimeEnvironment();
+
             string first = args.Length > 0 ? args[0] : String.Empty;
 
             if (String.Equals(first, "--background", StringComparison.OrdinalIgnoreCase))
             {
                 BackgroundRunner.EnsureAutoStartHealthy();
-                BackgroundRunner.Run();
+                BackgroundRunner.Run(!HasArgument(args, "--no-tray"));
                 return;
             }
 
@@ -73,17 +77,64 @@ namespace IZijinAssistant
 
             BackgroundRunner.EnsureAutoStartHealthy();
 
+            Exception uiError = null;
             try
             {
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
                 app.Run(new MainWindow());
             }
+            catch (Exception ex)
+            {
+                uiError = ex;
+            }
             finally
             {
                 try { uiMutex.ReleaseMutex(); }
                 catch { }
             }
+
+            if (uiError != null)
+            {
+                // 界面起不来也不能静默退出：留下日志并降级为带托盘的后台模式
+                LocalData.Log("界面启动失败，已降级为后台模式：" + uiError);
+                BackgroundRunner.EnsureAutoStartHealthy();
+                BackgroundRunner.Run(true);
+            }
+        }
+
+        private static bool HasArgument(string[] args, string flag)
+        {
+            for (int i = 0; i < args.Length; i++)
+                if (String.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // WPF 的字体缓存静态构造会读 windir 环境变量；取不到或路径非法时抛
+        // System.UriFormatException，随后整条 TypeInitializationException 链把进程带走
+        // （0xe0434352，用户看到的就是双击秒退）。启动最前面把运行环境补齐。
+        private static void EnsureRuntimeEnvironment()
+        {
+            try
+            {
+                string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!String.IsNullOrEmpty(windows))
+                {
+                    string windir = Environment.GetEnvironmentVariable("windir");
+                    if (String.IsNullOrEmpty(windir) || !Directory.Exists(windir))
+                        Environment.SetEnvironmentVariable("windir", windows);
+
+                    string systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
+                    if (String.IsNullOrEmpty(systemRoot) || !Directory.Exists(systemRoot))
+                        Environment.SetEnvironmentVariable("SystemRoot", windows);
+                }
+
+                string fontCache = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FontCache");
+                if (!String.IsNullOrEmpty(fontCache) && !Directory.Exists(fontCache))
+                    Directory.CreateDirectory(fontCache);
+            }
+            catch { }
         }
 
         private static void RenderPreview(string state, string outputPath)
@@ -456,6 +507,25 @@ namespace IZijinAssistant
             Process.Start(info);
         }
 
+        // 后台主机是否在跑：探测同名后台互斥量，拿不到所有权说明已有实例持有。
+        public static bool IsRunning()
+        {
+            try
+            {
+                bool created;
+                using (Mutex mutex = new Mutex(false, MutexName, out created))
+                {
+                    bool owns = false;
+                    try { owns = mutex.WaitOne(0, false); }
+                    catch (AbandonedMutexException) { owns = true; }
+                    if (!owns) return true;
+                    try { mutex.ReleaseMutex(); } catch { }
+                    return false;
+                }
+            }
+            catch { return false; }
+        }
+
         public static void Stop()
         {
             try
@@ -467,6 +537,11 @@ namespace IZijinAssistant
         }
 
         public static void Run()
+        {
+            Run(true);
+        }
+
+        public static void Run(bool withTray)
         {
             bool created;
             using (Mutex mutex = new Mutex(false, MutexName, out created))
@@ -484,76 +559,106 @@ namespace IZijinAssistant
                     try
                     {
                         stop.Reset();
-                        string lastState = String.Empty;
-                        while (!stop.WaitOne(0))
+
+                        Thread worker = new Thread(delegate() { AuthLoop(stop); });
+                        worker.IsBackground = true;
+                        worker.Name = "i-Zijin 认证循环";
+                        worker.Start();
+
+                        if (withTray)
                         {
-                            DateTime now = DateTime.Now;
-                            if (!IsWithinAuthWindow(now))
-                            {
-                                Report(ref lastState, "outside", "当前不在认证时段内（工作日 23:00–06:00）");
-                                if (stop.WaitOne(60000)) break;
-                                continue;
-                            }
-
-                            AccountSettings saved = LocalData.Load();
-                            if (saved == null || String.IsNullOrWhiteSpace(saved.UserName) || String.IsNullOrEmpty(saved.Password))
-                            {
-                                Report(ref lastState, "idle", "请先打开程序填写校园网账号和密码");
-                                if (stop.WaitOne(60000)) break;
-                                continue;
-                            }
-
-                            string ssid = GetSsid();
-                            if (!String.Equals(ssid, "i-Zijin", StringComparison.OrdinalIgnoreCase))
-                            {
-                                string profile = FindCampusProfile();
-                                if (String.IsNullOrEmpty(profile))
-                                {
-                                    Report(ref lastState, "error", "Windows 未保存 i-Zijin 配置，请先手动连接一次");
-                                    if (stop.WaitOne(60000)) break;
-                                    continue;
-                                }
-
-                                Report(ref lastState, "connecting", "正在自动连接 i-Zijin");
-                                int connectExitCode;
-                                ExecuteNetsh("wlan connect name=\"" + profile + "\" ssid=\"i-Zijin\"", out connectExitCode);
-                                if (connectExitCode != 0)
-                                    Report(ref lastState, "error", "自动连接失败，请检查 Windows 中保存的 i-Zijin 配置");
-                                else
-                                    Report(ref lastState, "connecting", "正在连接 i-Zijin，连上后自动认证");
-                                if (stop.WaitOne(20000)) break;
-                                continue;
-                            }
-
-                            Report(ref lastState, "pending", "正在检测校园网认证入口");
-                            PortalState result = CheckPortal();
-                            if (result.Online)
-                            {
-                                Report(ref lastState, "active", "网络已连接，可以正常访问互联网");
-                                if (stop.WaitOne(180000)) break;
-                                continue;
-                            }
-
-                            if (result.Portal != null && !String.IsNullOrWhiteSpace(result.Portal.Query))
-                            {
-                                string loginResult = SubmitLogin(result.Portal);
-                                Report(ref lastState, "pending", loginResult);
-                            }
-                            else
-                            {
-                                string detail = "未取得当前认证链接；可点击“打开认证页面”重新检测";
-                                Report(ref lastState, "waiting", detail);
-                            }
-                            if (stop.WaitOne(45000)) break;
+                            using (TrayHost tray = new TrayHost(stop))
+                                tray.RunMessageLoop();
+                            try { stop.Set(); } catch { }
+                            worker.Join(5000);
                         }
-                        LocalData.Status("idle", "自动认证已停止");
+                        else
+                        {
+                            worker.Join();
+                        }
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         LocalData.Status("error", "认证服务遇到问题，将在下次启动时重试");
+                        LocalData.Log("后台服务异常：" + ex.Message);
                     }
                 }
                 if (owns) mutex.ReleaseMutex();
+            }
+        }
+
+        // 认证主循环：独立线程跑，托盘消息泵在主线程序着，两者共用一个停止事件。
+        private static void AuthLoop(EventWaitHandle stop)
+        {
+            try
+            {
+                string lastState = String.Empty;
+                while (!stop.WaitOne(0))
+                {
+                    DateTime now = DateTime.Now;
+                    if (!IsWithinAuthWindow(now))
+                    {
+                        Report(ref lastState, "outside", "当前不在认证时段内（工作日 23:00–06:00）");
+                        if (stop.WaitOne(60000)) break;
+                        continue;
+                    }
+
+                    AccountSettings saved = LocalData.Load();
+                    if (saved == null || String.IsNullOrWhiteSpace(saved.UserName) || String.IsNullOrEmpty(saved.Password))
+                    {
+                        Report(ref lastState, "idle", "请先打开程序填写校园网账号和密码");
+                        if (stop.WaitOne(60000)) break;
+                        continue;
+                    }
+
+                    string ssid = GetSsid();
+                    if (!String.Equals(ssid, "i-Zijin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string profile = FindCampusProfile();
+                        if (String.IsNullOrEmpty(profile))
+                        {
+                            Report(ref lastState, "error", "Windows 未保存 i-Zijin 配置，请先手动连接一次");
+                            if (stop.WaitOne(60000)) break;
+                            continue;
+                        }
+
+                        Report(ref lastState, "connecting", "正在自动连接 i-Zijin");
+                        int connectExitCode;
+                        ExecuteNetsh("wlan connect name=\"" + profile + "\" ssid=\"i-Zijin\"", out connectExitCode);
+                        if (connectExitCode != 0)
+                            Report(ref lastState, "error", "自动连接失败，请检查 Windows 中保存的 i-Zijin 配置");
+                        else
+                            Report(ref lastState, "connecting", "正在连接 i-Zijin，连上后自动认证");
+                        if (stop.WaitOne(20000)) break;
+                        continue;
+                    }
+
+                    Report(ref lastState, "pending", "正在检测校园网认证入口");
+                    PortalState result = CheckPortal();
+                    if (result.Online)
+                    {
+                        Report(ref lastState, "active", "网络已连接，可以正常访问互联网");
+                        if (stop.WaitOne(180000)) break;
+                        continue;
+                    }
+
+                    if (result.Portal != null && !String.IsNullOrWhiteSpace(result.Portal.Query))
+                    {
+                        string loginResult = SubmitLogin(result.Portal);
+                        Report(ref lastState, "pending", loginResult);
+                    }
+                    else
+                    {
+                        string detail = "未取得当前认证链接；可点击“打开认证页面”重新检测";
+                        Report(ref lastState, "waiting", detail);
+                    }
+                    if (stop.WaitOne(45000)) break;
+                }
+                LocalData.Status("idle", "自动认证已停止");
+            }
+            catch
+            {
+                LocalData.Status("error", "认证服务遇到问题，将在下次启动时重试");
             }
         }
 
@@ -1126,6 +1231,271 @@ namespace IZijinAssistant
         }
     }
 
+    // 常驻托盘：图标颜色跟随 status.txt 的状态，右键可开界面 / 开认证页 / 退出。
+    // 只由后台进程创建，避免与界面进程重复出图标。
+    internal sealed class TrayHost : IDisposable
+    {
+        private readonly EventWaitHandle stopEvent;
+        private readonly Dictionary<string, Drawing.Icon> iconCache =
+            new Dictionary<string, Drawing.Icon>(StringComparer.Ordinal);
+        private readonly List<IntPtr> iconHandles = new List<IntPtr>();
+        private Drawing.Icon baseIcon;
+        private Forms.NotifyIcon notifyIcon;
+        private Forms.Timer timer;
+        private Forms.ApplicationContext context;
+        private Forms.ToolStripMenuItem statusItem;
+        private string lastState;
+        private bool disposed;
+
+        public TrayHost(EventWaitHandle stopEvent)
+        {
+            this.stopEvent = stopEvent;
+            try
+            {
+                string exe = Assembly.GetExecutingAssembly().Location;
+                if (!String.IsNullOrEmpty(exe) && File.Exists(exe))
+                    baseIcon = Drawing.Icon.ExtractAssociatedIcon(exe);
+            }
+            catch { }
+            if (baseIcon == null)
+            {
+                try { baseIcon = Drawing.SystemIcons.Application; }
+                catch { }
+            }
+        }
+
+        public void RunMessageLoop()
+        {
+            context = new Forms.ApplicationContext();
+            BuildNotifyIcon();
+
+            timer = new Forms.Timer();
+            timer.Interval = 2000;
+            timer.Tick += delegate { Refresh(); };
+            timer.Start();
+            Refresh();
+
+            Forms.Application.Run(context);
+
+            try { timer.Stop(); } catch { }
+        }
+
+        private void BuildNotifyIcon()
+        {
+            notifyIcon = new Forms.NotifyIcon();
+            notifyIcon.Icon = IconForState(null);
+            notifyIcon.Text = "i-Zijin 校园网助手";
+            notifyIcon.Visible = true;
+            notifyIcon.DoubleClick += delegate { OpenInterface(); };
+
+            Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
+            menu.ShowImageMargin = false;
+
+            statusItem = new Forms.ToolStripMenuItem("状态：等待连接");
+            statusItem.Enabled = false;
+            menu.Items.Add(statusItem);
+            menu.Items.Add(new Forms.ToolStripSeparator());
+
+            Forms.ToolStripMenuItem open = new Forms.ToolStripMenuItem("打开界面");
+            open.Click += delegate { OpenInterface(); };
+            menu.Items.Add(open);
+
+            Forms.ToolStripMenuItem portal = new Forms.ToolStripMenuItem("打开认证页面");
+            portal.Click += delegate { OpenPortalPageAsync(); };
+            menu.Items.Add(portal);
+
+            Forms.ToolStripMenuItem stopItem = new Forms.ToolStripMenuItem("停止自动认证");
+            stopItem.Click += delegate { StopAll(); };
+            menu.Items.Add(stopItem);
+
+            menu.Items.Add(new Forms.ToolStripSeparator());
+            Forms.ToolStripMenuItem quit = new Forms.ToolStripMenuItem("退出");
+            quit.Click += delegate { Quit(); };
+            menu.Items.Add(quit);
+
+            notifyIcon.ContextMenuStrip = menu;
+        }
+
+        private void Refresh()
+        {
+            if (disposed) return;
+            try
+            {
+                if (stopEvent != null && stopEvent.WaitOne(0))
+                {
+                    Forms.Application.Exit();
+                    return;
+                }
+
+                string[] status = LocalData.ReadStatus();
+                string state = status.Length > 0 ? status[0] : "idle";
+                string detail = status.Length > 1 ? status[1] : String.Empty;
+
+                notifyIcon.Text = Truncate("i-Zijin｜" + StateTitle(state) + "：" + detail, 63);
+                if (statusItem != null) statusItem.Text = Truncate("状态：" + StateTitle(state) + " - " + detail, 80);
+
+                if (!String.Equals(state, lastState, StringComparison.Ordinal))
+                {
+                    lastState = state;
+                    notifyIcon.Icon = IconForState(state);
+                }
+            }
+            catch { }
+        }
+
+        private static string StateTitle(string state)
+        {
+            if (state == "active") return "连接正常";
+            if (state == "connecting") return "正在连接";
+            if (state == "pending") return "正在认证";
+            if (state == "waiting") return "等待认证入口";
+            if (state == "outside") return "非认证时段";
+            if (state == "error") return "需要检查";
+            return "等待连接";
+        }
+
+        private static Drawing.Color DotColor(string state)
+        {
+            if (state == "active") return Drawing.Color.FromArgb(255, 27, 154, 119);
+            if (state == "error") return Drawing.Color.FromArgb(255, 199, 92, 92);
+            if (state == "connecting" || state == "pending" || state == "waiting")
+                return Drawing.Color.FromArgb(255, 212, 150, 47);
+            return Drawing.Color.FromArgb(255, 135, 150, 169);
+        }
+
+        private Drawing.Icon IconForState(string state)
+        {
+            string key = String.IsNullOrEmpty(state) ? "idle" : state;
+            Drawing.Icon cached;
+            if (iconCache.TryGetValue(key, out cached)) return cached;
+
+            Drawing.Icon result = null;
+            try
+            {
+                using (Drawing.Bitmap canvas = new Drawing.Bitmap(32, 32))
+                {
+                    using (Drawing.Graphics graphics = Drawing.Graphics.FromImage(canvas))
+                    {
+                        graphics.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                        graphics.InterpolationMode = Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        graphics.Clear(Drawing.Color.Transparent);
+                        if (baseIcon != null)
+                        {
+                            using (Drawing.Icon scaled = new Drawing.Icon(baseIcon, 32, 32))
+                                graphics.DrawIcon(scaled, new Drawing.Rectangle(0, 0, 32, 32));
+                        }
+                        using (Drawing.SolidBrush brush = new Drawing.SolidBrush(DotColor(key)))
+                            graphics.FillEllipse(brush, 18, 18, 13, 13);
+                        using (Drawing.Pen pen = new Drawing.Pen(Drawing.Color.White, 1.6f))
+                            graphics.DrawEllipse(pen, 18, 18, 13, 13);
+                    }
+                    IntPtr handle = canvas.GetHicon();
+                    iconHandles.Add(handle);
+                    result = Drawing.Icon.FromHandle(handle);
+                }
+            }
+            catch { }
+
+            if (result == null) result = baseIcon != null ? baseIcon : Drawing.SystemIcons.Application;
+            iconCache[key] = result;
+            return result;
+        }
+
+        private static string Truncate(string value, int limit)
+        {
+            if (String.IsNullOrEmpty(value)) return String.Empty;
+            if (value.Length <= limit) return value;
+            return value.Substring(0, limit - 1) + "…";
+        }
+
+        private void OpenInterface()
+        {
+            try
+            {
+                string exe = Assembly.GetExecutingAssembly().Location;
+                ProcessStartInfo info = new ProcessStartInfo(exe);
+                info.UseShellExecute = true;
+                info.WorkingDirectory = Path.GetDirectoryName(exe);
+                Process.Start(info);
+            }
+            catch (Exception ex)
+            {
+                LocalData.Log("托盘：打开界面失败 " + ex.Message);
+            }
+        }
+
+        private void OpenPortalPageAsync()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string detail = BackgroundRunner.OpenPortalPage();
+                    LocalData.Log("托盘：打开认证页面 " + (detail ?? String.Empty));
+                }
+                catch (Exception ex)
+                {
+                    LocalData.Log("托盘：打开认证页面失败 " + ex.Message);
+                }
+            });
+        }
+
+        private void StopAll()
+        {
+            try
+            {
+                BackgroundRunner.ConfigureAutoStart(false);
+                if (stopEvent != null) stopEvent.Set();
+            }
+            catch { }
+            LocalData.Status("idle", "自动认证已停止");
+            Forms.Application.Exit();
+        }
+
+        private void Quit()
+        {
+            try { if (stopEvent != null) stopEvent.Set(); }
+            catch { }
+            Forms.Application.Exit();
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            try { if (timer != null) { timer.Stop(); timer.Dispose(); } }
+            catch { }
+            try
+            {
+                if (notifyIcon != null)
+                {
+                    notifyIcon.Visible = false;
+                    if (notifyIcon.ContextMenuStrip != null) notifyIcon.ContextMenuStrip.Dispose();
+                    notifyIcon.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                foreach (Drawing.Icon icon in iconCache.Values)
+                {
+                    if (icon == null || ReferenceEquals(icon, baseIcon)) continue;
+                    try { icon.Dispose(); } catch { }
+                }
+                iconCache.Clear();
+                foreach (IntPtr handle in iconHandles)
+                {
+                    try { DestroyIcon(handle); } catch { }
+                }
+                iconHandles.Clear();
+            }
+            catch { }
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr handle);
+    }
+
+
     internal sealed class MainWindow : Window
     {
         private readonly TextBox userBox;
@@ -1398,7 +1768,13 @@ namespace IZijinAssistant
 
         private void OnWindowClosing(object sender, CancelEventArgs e)
         {
-            if (!allowClose) BackgroundRunner.Stop();
+            if (allowClose) return;
+            // 关窗口只是收起界面：后台与托盘必须继续跑，否则用户一关窗就"程序消失了"
+            try
+            {
+                if (!BackgroundRunner.IsRunning()) BackgroundRunner.Start();
+            }
+            catch { }
         }
 
         private void StartActivationListener()
