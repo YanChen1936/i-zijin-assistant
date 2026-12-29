@@ -25,31 +25,65 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("i-Zijin Campus Assistant")]
 [assembly: AssemblyProduct("i-Zijin 校园网自动认证")]
 [assembly: AssemblyDescription("Single-file Windows desktop app for i-Zijin network authentication")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace IZijinAssistant
 {
     internal static class Program
     {
+        private const string UiMutexName = "Local\\IZijinAssistant.Ui";
+        private static Mutex uiMutex;
+
         [STAThread]
         private static void Main(string[] args)
         {
-            if (args.Length > 0 && String.Equals(args[0], "--background", StringComparison.OrdinalIgnoreCase))
+            string first = args.Length > 0 ? args[0] : String.Empty;
+
+            if (String.Equals(first, "--background", StringComparison.OrdinalIgnoreCase))
             {
+                BackgroundRunner.EnsureAutoStartHealthy();
                 BackgroundRunner.Run();
                 return;
             }
 
-            if (args.Length > 0 && String.Equals(args[0], "--render", StringComparison.OrdinalIgnoreCase) && args.Length > 2)
+            if (String.Equals(first, "--render", StringComparison.OrdinalIgnoreCase) && args.Length > 2)
             {
                 RenderPreview(args[1], args[2]);
                 return;
             }
 
-            Application app = new Application();
-            app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-            app.Run(new MainWindow());
+            if (String.Equals(first, "--diagnose", StringComparison.OrdinalIgnoreCase))
+            {
+                BackgroundRunner.EnsureAutoStartHealthy();
+                BackgroundRunner.Diagnose();
+                return;
+            }
+
+            bool owns;
+            uiMutex = new Mutex(false, UiMutexName);
+            try { owns = uiMutex.WaitOne(0, false); }
+            catch (AbandonedMutexException) { owns = true; }
+
+            if (!owns)
+            {
+                BackgroundRunner.RequestShowWindow();
+                return;
+            }
+
+            BackgroundRunner.EnsureAutoStartHealthy();
+
+            try
+            {
+                Application app = new Application();
+                app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                app.Run(new MainWindow());
+            }
+            finally
+            {
+                try { uiMutex.ReleaseMutex(); }
+                catch { }
+            }
         }
 
         private static void RenderPreview(string state, string outputPath)
@@ -160,6 +194,16 @@ namespace IZijinAssistant
                 string old = File.Exists(StatusPath) ? File.ReadAllText(StatusPath, Encoding.UTF8) : String.Empty;
                 if (String.Equals(old, value, StringComparison.Ordinal)) return;
                 File.WriteAllText(StatusPath, value, Encoding.UTF8);
+                Log(message);
+            }
+            catch { }
+        }
+
+        public static void Log(string message)
+        {
+            try
+            {
+                Directory.CreateDirectory(Folder);
                 if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 262144)
                     File.WriteAllText(LogPath, "日志已轮换。" + Environment.NewLine, Encoding.UTF8);
                 File.AppendAllText(LogPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + message + Environment.NewLine, Encoding.UTF8);
@@ -189,6 +233,13 @@ namespace IZijinAssistant
         private const string RunValue = "i-Zijin Assistant";
         private const string PreferenceKey = @"Software\i-Zijin Assistant";
         private const string AutoStartPreferenceValue = "AutoStartEnabled";
+        private const string StartupApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        private const string StartupFolderApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+        private const string ShortcutFileName = "i-Zijin Assistant.lnk";
+        private const string BackgroundArgument = "--background";
+        public const string ActivateEventName = "Local\\IZijinAssistant.Activate";
+        private const string BrowserUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
         private static readonly string[] ProbeUrls = new[]
         {
             "http://www.msftconnecttest.com/connecttest.txt",
@@ -212,68 +263,152 @@ namespace IZijinAssistant
             catch { return true; }
         }
 
+        private static string ExecutablePath
+        {
+            get { return Assembly.GetExecutingAssembly().Location; }
+        }
+
+        public static string GetStartupShortcutPath()
+        {
+            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (String.IsNullOrEmpty(startup)) return null;
+            return Path.Combine(startup, ShortcutFileName);
+        }
+
+        public static bool IsAutoStartConfigured()
+        {
+            try
+            {
+                if (!ShouldAutoStartAtLogin()) return false;
+                string shortcut = GetStartupShortcutPath();
+                return !String.IsNullOrEmpty(shortcut) && ShortcutTargets(shortcut, ExecutablePath);
+            }
+            catch { return false; }
+        }
+
         public static void ConfigureAutoStart(bool enabled)
         {
-            string exe = Assembly.GetExecutingAssembly().Location;
-            string command = "\"" + exe + "\" --background";
-            string shortcutPath = GetStartupShortcutPath();
+            using (RegistryKey preference = Registry.CurrentUser.CreateSubKey(PreferenceKey))
+            {
+                if (preference == null) throw new InvalidOperationException("无法保存开机自启偏好设置。");
+                preference.SetValue(AutoStartPreferenceValue, enabled ? 1 : 0, RegistryValueKind.DWord);
+            }
+
+            RemoveRunEntry();
+
+            string shortcut = GetStartupShortcutPath();
+            if (String.IsNullOrEmpty(shortcut)) throw new InvalidOperationException("Windows 启动文件夹不可用。");
 
             if (enabled)
             {
-                bool registered = false;
-                try
-                {
-                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
-                    {
-                        if (key != null)
-                        {
-                            key.SetValue(RunValue, command, RegistryValueKind.String);
-                            registered = String.Equals(key.GetValue(RunValue) as string, command, StringComparison.OrdinalIgnoreCase);
-                        }
-                    }
-                }
-                catch { }
-
-                if (!registered) CreateStartupShortcut(exe, shortcutPath);
-                else TryDeleteShortcut(shortcutPath);
-
-                using (RegistryKey preference = Registry.CurrentUser.CreateSubKey(PreferenceKey))
-                {
-                    if (preference == null) throw new InvalidOperationException("无法保存开机自启偏好设置。");
-                    preference.SetValue(AutoStartPreferenceValue, 1, RegistryValueKind.DWord);
-                }
-                if (!registered && !File.Exists(shortcutPath))
-                    throw new InvalidOperationException("无法建立开机自启入口。");
-                return;
+                ClearShortcutApproval();
+                WriteStartupShortcut(shortcut, ExecutablePath);
+                if (!ShortcutTargets(shortcut, ExecutablePath))
+                    throw new InvalidOperationException("无法建立开机自启快捷方式。");
             }
+            else
+            {
+                DeleteShortcut(shortcut);
+            }
+        }
 
+        public static void EnsureAutoStartHealthy()
+        {
+            try
+            {
+                RemoveRunEntry();
+                string shortcut = GetStartupShortcutPath();
+                if (String.IsNullOrEmpty(shortcut)) return;
+                ClearShortcutApproval();
+
+                if (!ShouldAutoStartAtLogin())
+                {
+                    DeleteShortcut(shortcut);
+                    return;
+                }
+
+                if (ShortcutTargets(shortcut, ExecutablePath)) return;
+
+                WriteStartupShortcut(shortcut, ExecutablePath);
+                LocalData.Log("已按当前程序位置重建开机自启快捷方式：" + ExecutablePath);
+            }
+            catch (Exception ex)
+            {
+                LocalData.Log("开机自启自愈失败：" + ex.Message);
+            }
+        }
+
+        private static void RemoveRunEntry()
+        {
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, true))
                     if (key != null) key.DeleteValue(RunValue, false);
             }
             catch { }
-            TryDeleteShortcut(shortcutPath);
-            using (RegistryKey preference = Registry.CurrentUser.CreateSubKey(PreferenceKey))
+            try
             {
-                if (preference == null) throw new InvalidOperationException("无法保存开机自启偏好设置。");
-                preference.SetValue(AutoStartPreferenceValue, 0, RegistryValueKind.DWord);
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupApprovedKey, true))
+                    if (key != null) key.DeleteValue(RunValue, false);
+            }
+            catch { }
+        }
+
+        private static void ClearShortcutApproval()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupFolderApprovedKey, true))
+                    if (key != null) key.DeleteValue(ShortcutFileName, false);
+            }
+            catch { }
+        }
+
+        private static string ReadRunEntry()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                {
+                    if (key == null) return null;
+                    return key.GetValue(RunValue) as string;
+                }
+            }
+            catch { return null; }
+        }
+
+        private static bool ShortcutTargets(string shortcutPath, string executable)
+        {
+            if (String.IsNullOrEmpty(shortcutPath) || !File.Exists(shortcutPath)) return false;
+            object shell = null;
+            object shortcut = null;
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null) return false;
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
+                Type shortcutType = shortcut.GetType();
+                string target = shortcutType.InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, new object[0]) as string;
+                return String.Equals((target ?? String.Empty).Trim(), executable, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+            finally
+            {
+                if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.ReleaseComObject(shortcut);
+                if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
             }
         }
 
-        private static string GetStartupShortcutPath()
-        {
-            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            return Path.Combine(startup, "i-Zijin Assistant.lnk");
-        }
-
-        private static void CreateStartupShortcut(string executable, string shortcutPath)
+        private static void WriteStartupShortcut(string shortcutPath, string executable)
         {
             string folder = Path.GetDirectoryName(shortcutPath);
             if (String.IsNullOrEmpty(folder)) throw new InvalidOperationException("Windows 启动文件夹不可用。");
             Directory.CreateDirectory(folder);
+
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null) throw new InvalidOperationException("无法创建 Windows 启动快捷方式。");
+
             object shell = null;
             object shortcut = null;
             try
@@ -282,10 +417,10 @@ namespace IZijinAssistant
                 shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
                 Type shortcutType = shortcut.GetType();
                 shortcutType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { executable });
-                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { "--background" });
+                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { BackgroundArgument });
                 shortcutType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(executable) });
-                shortcutType.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, shortcut, new object[] { 7 });
-                shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "i-Zijin 校园网自动认证" });
+                shortcutType.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, shortcut, new object[] { 1 });
+                shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "i-Zijin 校园网自动认证（开机自启）" });
                 shortcutType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { executable + ",0" });
                 shortcutType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, new object[0]);
             }
@@ -296,24 +431,20 @@ namespace IZijinAssistant
             }
         }
 
-        private static void TryDeleteShortcut(string shortcutPath)
+        private static void DeleteShortcut(string shortcutPath)
         {
-            try { if (File.Exists(shortcutPath)) File.Delete(shortcutPath); }
+            try { if (!String.IsNullOrEmpty(shortcutPath) && File.Exists(shortcutPath)) File.Delete(shortcutPath); }
             catch { }
         }
 
-        public static bool IsAutoStartEnabled()
+        public static void RequestShowWindow()
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, false))
-                {
-                    if (key == null) return false;
-                    string value = key.GetValue(RunValue) as string;
-                    return value != null && value.IndexOf(Assembly.GetExecutingAssembly().Location, StringComparison.OrdinalIgnoreCase) >= 0;
-                }
+                using (EventWaitHandle handle = EventWaitHandle.OpenExisting(ActivateEventName))
+                    handle.Set();
             }
-            catch { return false; }
+            catch { }
         }
 
         public static void Start()
@@ -344,6 +475,8 @@ namespace IZijinAssistant
                 try { owns = mutex.WaitOne(0, false); }
                 catch (AbandonedMutexException) { owns = true; }
                 if (!owns) return;
+
+                EnsureAutoStartHealthy();
 
                 bool eventCreated;
                 using (EventWaitHandle stop = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName, out eventCreated))
@@ -543,10 +676,22 @@ namespace IZijinAssistant
         {
             public bool Online;
             public Uri Portal;
+            public string Evidence = String.Empty;
+        }
+
+        private sealed class LoginOutcome
+        {
+            public bool Success;
+            public string Message = String.Empty;
+            public string Token = String.Empty;
+            public bool PageExpired;
         }
 
         private static PortalState CheckPortal()
         {
+            StringBuilder evidence = new StringBuilder();
+            Uri fallback = null;
+
             foreach (string url in ProbeUrls)
             {
                 HttpWebRequest request = null;
@@ -557,65 +702,70 @@ namespace IZijinAssistant
                     request.Method = "GET";
                     request.AllowAutoRedirect = false;
                     request.Proxy = null;
-                    request.Timeout = 3000;
-                    request.ReadWriteTimeout = 3000;
-                    request.UserAgent = "i-Zijin Assistant/1.0";
+                    request.Timeout = 3500;
+                    request.ReadWriteTimeout = 3500;
+                    request.UserAgent = BrowserUserAgent;
                     try { response = (HttpWebResponse)request.GetResponse(); }
                     catch (WebException ex) { response = ex.Response as HttpWebResponse; }
-                    if (response == null) continue;
+                    if (response == null)
+                    {
+                        evidence.Append(url + " 无响应；");
+                        continue;
+                    }
 
-                    if ((int)response.StatusCode == 204)
-                        return new PortalState { Online = true, Portal = null };
+                    int status = (int)response.StatusCode;
+                    if (status == 204)
+                        return new PortalState { Online = true, Evidence = "免探测地址返回 204" };
 
                     Uri baseUri = request.RequestUri;
                     string location = response.Headers[HttpResponseHeader.Location];
                     Uri candidate = MakePortalCandidate(location, baseUri);
-                    if (candidate != null) return new PortalState { Online = false, Portal = candidate };
+                    if (candidate != null && HasSessionQuery(candidate))
+                        return new PortalState
+                        {
+                            Portal = candidate,
+                            Evidence = url + " 返回 HTTP " + status + " → " + candidate.AbsoluteUri
+                        };
 
-                    if ((int)response.StatusCode == 200)
+                    if (status == 200)
                     {
-                        string body;
-                        using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                            body = reader.ReadToEnd();
-
+                        string body = ReadBody(response);
                         if (IsExpectedProbeResponse(url, body))
-                            return new PortalState { Online = true, Portal = null };
+                            return new PortalState { Online = true, Evidence = "探测页内容正常" };
 
-                        Match redirect = Regex.Match(body,
-                            @"(?is)(?:window\s*\.\s*location(?:\s*\.\s*href)?|location(?:\s*\.\s*href)?)\s*=\s*[""']([^""'<>]+)[""']");
-                        if (redirect.Success)
-                        {
-                            candidate = MakePortalCandidate(redirect.Groups[1].Value, baseUri);
-                            if (candidate != null) return new PortalState { Online = false, Portal = candidate };
-                        }
+                        candidate = FindPortalInBody(body, baseUri);
+                        if (candidate != null)
+                            return new PortalState
+                            {
+                                Portal = candidate,
+                                Evidence = url + " 返回 200，页面内入口 → " + candidate.AbsoluteUri
+                            };
 
-                        MatchCollection urls = Regex.Matches(body, @"https?://[^'""\s<>]+");
-                        foreach (Match match in urls)
-                        {
-                            candidate = MakePortalCandidate(match.Value, baseUri);
-                            if (candidate != null) return new PortalState { Online = false, Portal = candidate };
-                        }
-
-                        Match metaRefresh = Regex.Match(body,
-                            @"(?is)<meta[^>]+http-equiv\s*=\s*[""']?refresh[""']?[^>]+content\s*=\s*[""'][^""']*url\s*=\s*([^""'\s>]+)");
-                        if (metaRefresh.Success)
-                        {
-                            candidate = MakePortalCandidate(metaRefresh.Groups[1].Value, baseUri);
-                            if (candidate != null) return new PortalState { Online = false, Portal = candidate };
-                        }
+                        evidence.Append(url + " 返回 200 但页面里没有可用入口（" + Compact(body, 60) + "）；");
+                    }
+                    else
+                    {
+                        if (candidate != null && fallback == null) fallback = candidate;
+                        evidence.Append(url + " 返回 HTTP " + status +
+                            (String.IsNullOrEmpty(location) ? String.Empty : " → " + Compact(location, 80)) + "；");
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    evidence.Append(url + " 探测异常（" + Compact(ex.Message, 40) + "）；");
+                }
                 finally
                 {
                     if (response != null) response.Close();
                 }
             }
-            return new PortalState { Online = false, Portal = null };
+
+            return new PortalState { Portal = fallback, Evidence = evidence.ToString() };
         }
 
         private static bool IsExpectedProbeResponse(string url, string body)
         {
+            if (String.IsNullOrEmpty(body)) return false;
             if (url.IndexOf("msftconnecttest.com/connecttest.txt", StringComparison.OrdinalIgnoreCase) >= 0)
                 return String.Equals(body.Trim(), "Microsoft Connect Test", StringComparison.OrdinalIgnoreCase);
             if (url.IndexOf("captive.apple.com/hotspot-detect.html", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -623,18 +773,99 @@ namespace IZijinAssistant
             return false;
         }
 
+        private static string ReadBody(HttpWebResponse response)
+        {
+            try
+            {
+                Encoding encoding = Encoding.UTF8;
+                string charset = response.CharacterSet;
+                if (!String.IsNullOrEmpty(charset))
+                {
+                    try { encoding = Encoding.GetEncoding(charset); }
+                    catch { }
+                }
+                using (Stream stream = response.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, encoding))
+                    return reader.ReadToEnd();
+            }
+            catch { return String.Empty; }
+        }
+
+        private static string Compact(string value, int limit)
+        {
+            if (String.IsNullOrEmpty(value)) return String.Empty;
+            StringBuilder builder = new StringBuilder(value.Length);
+            foreach (char c in value) builder.Append(Char.IsControl(c) ? ' ' : c);
+            string text = Regex.Replace(builder.ToString(), @"\s+", " ").Trim();
+            if (text.Length > limit) text = text.Substring(0, limit) + "…";
+            return text;
+        }
+
+        private static Uri FindPortalInBody(string body, Uri baseUri)
+        {
+            if (String.IsNullOrEmpty(body)) return null;
+            List<string> raws = new List<string>();
+
+            foreach (Match match in Regex.Matches(body,
+                @"(?is)location(?:\s*\.\s*(?:href|replace))?\s*[=\(]\s*[""']([^""'<>]+)[""']"))
+                raws.Add(match.Groups[1].Value);
+
+            Match refresh = Regex.Match(body,
+                @"(?is)<meta[^>]+http-equiv\s*=\s*[""']?refresh[""']?[^>]+content\s*=\s*[""'][^""']*url\s*=\s*([^""'\s>]+)");
+            if (refresh.Success) raws.Add(refresh.Groups[1].Value);
+
+            foreach (Match match in Regex.Matches(body, @"https?://[^\s'""<>\\]+"))
+                raws.Add(match.Value);
+
+            Uri best = null;
+            int bestScore = 0;
+            foreach (string raw in raws)
+            {
+                Uri candidate = MakePortalCandidate(raw, baseUri);
+                if (candidate == null) continue;
+                int score = ScorePortal(candidate);
+                if (score > bestScore) { best = candidate; bestScore = score; }
+            }
+            return best;
+        }
+
+        private static int ScorePortal(Uri uri)
+        {
+            string path = uri.AbsolutePath.ToLowerInvariant();
+            int score = 1;
+            if (path.EndsWith("index.jsp")) score += 20;
+            else if (path.IndexOf("eportal") >= 0) score += 12;
+            else if (path.IndexOf("portal") >= 0 || path.IndexOf("login") >= 0 ||
+                     path.IndexOf("auth") >= 0 || path.IndexOf("wlan") >= 0) score += 8;
+            if (HasSessionQuery(uri)) score += 6;
+            return score;
+        }
+
+        private static bool HasSessionQuery(Uri uri)
+        {
+            return uri != null && !String.IsNullOrEmpty(uri.Query) && uri.Query.Length > 8;
+        }
+
         private static Uri MakePortalCandidate(string raw, Uri baseUri)
         {
             if (String.IsNullOrWhiteSpace(raw)) return null;
+            string value = DecodeHtml(raw.Trim().TrimEnd(';', ')', ','));
             try
             {
                 Uri uri;
-                if (!Uri.TryCreate(baseUri, raw.Trim().TrimEnd(';', ')'), out uri)) return null;
-                if (!Regex.IsMatch(uri.AbsolutePath, @"(?i)index\.jsp$")) return null;
+                if (!Uri.TryCreate(baseUri, value, out uri)) return null;
+                if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return null;
                 if (!IsPrivateAddress(uri)) return null;
                 return uri;
             }
             catch { return null; }
+        }
+
+        private static string DecodeHtml(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return value;
+            return value.Replace("&amp;", "&").Replace("&quot;", "\"").Replace("&#39;", "'")
+                        .Replace("&lt;", "<").Replace("&gt;", ">");
         }
 
         private static bool IsPrivateAddress(Uri uri)
@@ -659,6 +890,16 @@ namespace IZijinAssistant
             return false;
         }
 
+        private static string InterFacePath(Uri portal)
+        {
+            string path = portal.AbsolutePath;
+            if (Regex.IsMatch(path, @"(?i)index\.jsp$"))
+                return Regex.Replace(path, @"(?i)index\.jsp$", "InterFace.do");
+            if (path.EndsWith("/")) return path + "InterFace.do";
+            int slash = path.LastIndexOf('/');
+            return (slash >= 0 ? path.Substring(0, slash + 1) : "/") + "InterFace.do";
+        }
+
         private static string SubmitLogin(Uri portal)
         {
             try
@@ -670,61 +911,218 @@ namespace IZijinAssistant
 
                 string query = portal.Query.TrimStart('?');
                 if (String.IsNullOrWhiteSpace(query)) return "认证入口缺少本次会话参数；点击“打开认证页面”继续";
-                query = query.Replace("&", "%2526").Replace("=", "%253D");
 
-                UriBuilder builder = new UriBuilder(portal);
-                builder.Path = Regex.Replace(portal.AbsolutePath, @"(?i)index\.jsp$", "InterFace.do");
-                builder.Query = "method=login";
-                string form = "userId=" + Uri.EscapeDataString(account.UserName) +
-                    "&password=" + Uri.EscapeDataString(account.Password) +
-                    "&service=" + account.ServiceCode +
-                    "&queryString=" + query +
-                    "&operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=false";
+                CookieContainer cookies = new CookieContainer();
+                string pageError = OpenPortalSession(portal, cookies);
+                if (!String.IsNullOrEmpty(pageError)) return pageError;
 
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(builder.Uri);
-                request.Method = "POST";
-                request.AllowAutoRedirect = false;
-                request.Proxy = null;
-                request.Timeout = 10000;
-                request.ContentType = "application/x-www-form-urlencoded; charset=UTF-8";
-                request.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
-                byte[] bytes = Encoding.UTF8.GetBytes(form);
-                request.ContentLength = bytes.Length;
-                using (Stream stream = request.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+                LoginOutcome outcome = PostLogin(portal, account, query, cookies, String.Empty);
+                if (outcome.Success) return SuccessMessage(outcome);
 
-                try
+                if (outcome.PageExpired && !String.IsNullOrEmpty(outcome.Token))
                 {
-                    using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                        return "认证请求已提交，正在确认网络状态";
+                    outcome = PostLogin(portal, account, query, cookies, outcome.Token);
+                    if (outcome.Success) return SuccessMessage(outcome);
                 }
+
+                string detail = String.IsNullOrEmpty(outcome.Message) ? "认证未通过" : "认证失败：" + outcome.Message;
+                LocalData.Log(detail + "（入口 " + portal.AbsoluteUri + "）");
+                return detail + "，稍后自动重试";
+            }
+            catch (Exception ex)
+            {
+                LocalData.Log("认证请求异常：" + ex.Message);
+                return "认证请求未完成，稍后会自动重试";
+            }
+        }
+
+        private static string SuccessMessage(LoginOutcome outcome)
+        {
+            return String.IsNullOrEmpty(outcome.Message) ? "认证已通过，正在确认联网状态" : "认证已通过：" + outcome.Message;
+        }
+
+        private static string OpenPortalSession(Uri portal, CookieContainer cookies)
+        {
+            HttpWebResponse response = null;
+            try
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(portal);
+                request.Method = "GET";
+                request.AllowAutoRedirect = true;
+                request.Proxy = null;
+                request.CookieContainer = cookies;
+                request.Timeout = 8000;
+                request.ReadWriteTimeout = 8000;
+                request.UserAgent = BrowserUserAgent;
+                try { response = (HttpWebResponse)request.GetResponse(); }
                 catch (WebException ex)
                 {
-                    HttpWebResponse errorResponse = ex.Response as HttpWebResponse;
-                    if (errorResponse != null)
-                    {
-                        int status = (int)errorResponse.StatusCode;
-                        errorResponse.Close();
-                        return "认证服务器返回 HTTP " + status + "，稍后自动重试";
-                    }
-                    return "认证服务器暂不可达，稍后自动重试";
+                    response = ex.Response as HttpWebResponse;
+                    if (response == null) return "打不开认证入口页面，稍后自动重试";
                 }
+
+                string body = ReadBody(response);
+                if (body.IndexOf("设备未注册", StringComparison.Ordinal) >= 0)
+                    return "认证入口拒绝了本次会话（门户提示设备未注册），等待下次检测";
+                if (String.IsNullOrWhiteSpace(body))
+                    return "认证入口返回空页面，稍后自动重试";
+                return null;
             }
             catch
             {
-                return "认证请求未完成，稍后会自动重试";
+                return "打不开认证入口页面，稍后自动重试";
             }
+            finally
+            {
+                if (response != null) response.Close();
+            }
+        }
+
+        private static LoginOutcome PostLogin(Uri portal, AccountSettings account, string query,
+            CookieContainer cookies, string token)
+        {
+            UriBuilder builder = new UriBuilder(portal);
+            builder.Path = InterFacePath(portal);
+            builder.Query = "method=login";
+
+            string form = "userId=" + EscapeTwice(account.UserName) +
+                "&password=" + Uri.EscapeDataString(account.Password) +
+                "&service=" + account.ServiceCode +
+                "&queryString=" + query.Replace("&", "%2526").Replace("=", "%253D") +
+                "&operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=false";
+            if (!String.IsNullOrEmpty(token)) form += "&loginToken=" + Uri.EscapeDataString(token);
+
+            byte[] bytes = Encoding.UTF8.GetBytes(form);
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(builder.Uri);
+            request.Method = "POST";
+            request.AllowAutoRedirect = false;
+            request.Proxy = null;
+            request.CookieContainer = cookies;
+            request.Timeout = 12000;
+            request.ReadWriteTimeout = 12000;
+            request.ContentType = "application/x-www-form-urlencoded; charset=UTF-8";
+            request.UserAgent = BrowserUserAgent;
+            try { request.Referer = portal.AbsoluteUri; }
+            catch { }
+            request.ContentLength = bytes.Length;
+            using (Stream stream = request.GetRequestStream())
+                stream.Write(bytes, 0, bytes.Length);
+
+            HttpWebResponse response = null;
+            try
+            {
+                try { response = (HttpWebResponse)request.GetResponse(); }
+                catch (WebException ex)
+                {
+                    response = ex.Response as HttpWebResponse;
+                    if (response == null) return new LoginOutcome { Message = "认证服务器暂不可达" };
+                }
+                return ParseLoginOutcome(ReadBody(response));
+            }
+            finally
+            {
+                if (response != null) response.Close();
+            }
+        }
+
+        private static string EscapeTwice(string value)
+        {
+            return Uri.EscapeDataString(Uri.EscapeDataString(value ?? String.Empty));
+        }
+
+        private static LoginOutcome ParseLoginOutcome(string body)
+        {
+            LoginOutcome outcome = new LoginOutcome();
+            if (String.IsNullOrWhiteSpace(body))
+            {
+                outcome.Message = "认证服务器返回空响应";
+                return outcome;
+            }
+
+            Match result = Regex.Match(body, "\"result\"\\s*:\\s*\"([^\"]*)\"");
+            Match message = Regex.Match(body, "\"message\"\\s*:\\s*\"([^\"]*)\"");
+            Match token = Regex.Match(body, "\"loginToken\"\\s*:\\s*\"([^\"]*)\"");
+
+            if (result.Success)
+                outcome.Success = String.Equals(result.Groups[1].Value, "success", StringComparison.OrdinalIgnoreCase);
+            else
+                outcome.Success = body.IndexOf("\"fail\"", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                  body.IndexOf("success", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            outcome.Message = message.Success ? DecodeJson(message.Groups[1].Value) : Compact(body, 90);
+            outcome.Token = token.Success ? token.Groups[1].Value : String.Empty;
+
+            string lower = outcome.Message.ToLowerInvariant();
+            outcome.PageExpired = lower.IndexOf("page expired") >= 0 ||
+                                  lower.IndexOf("login again") >= 0 ||
+                                  outcome.Message.IndexOf("页面过期") >= 0;
+            return outcome;
+        }
+
+        private static string DecodeJson(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return value;
+            string text = Regex.Replace(value, @"\\u([0-9a-fA-F]{4})", delegate(Match match)
+            {
+                return ((char)Convert.ToInt32(match.Groups[1].Value, 16)).ToString();
+            });
+            return text.Replace("\\/", "/").Replace("\\\"", "\"").Replace("\\\\", "\\")
+                       .Replace("\\r", " ").Replace("\\n", " ");
         }
 
         public static string OpenPortalPage()
         {
             PortalState state = CheckPortal();
             if (state.Online) return "网络检测已显示联网正常，无需打开认证页面";
-            if (state.Portal == null || String.IsNullOrWhiteSpace(state.Portal.Query))
-                return "本次探测没有拿到带会话参数的认证链接；请确认已连接 i-Zijin 后重试";
+            if (state.Portal == null || !HasSessionQuery(state.Portal))
+            {
+                LocalData.Log("门户探测未取得入口：" + state.Evidence);
+                return "本次探测没有拿到带会话参数的认证链接（" + Compact(state.Evidence, 60) +
+                    "）；请确认已连接 i-Zijin 后重试";
+            }
             ProcessStartInfo info = new ProcessStartInfo(state.Portal.AbsoluteUri);
             info.UseShellExecute = true;
             Process.Start(info);
             return "已打开本次校园网认证页面，请在浏览器中完成登录";
+        }
+
+        public static void Diagnose()
+        {
+            StringBuilder report = new StringBuilder();
+            try
+            {
+                report.AppendLine("i-Zijin 诊断报告 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                report.AppendLine("程序：" + ExecutablePath);
+                report.AppendLine("版本：" + Assembly.GetExecutingAssembly().GetName().Version);
+                report.AppendLine("SSID：" + (GetSsid() ?? "未连接"));
+                report.AppendLine("自启偏好：" + (ShouldAutoStartAtLogin() ? "开启" : "关闭"));
+                report.AppendLine("启动快捷方式：" + (GetStartupShortcutPath() ?? "不可用"));
+                report.AppendLine("快捷方式指向当前程序：" + (IsAutoStartConfigured() ? "是" : "否"));
+                report.AppendLine("自启 Run 项残留：" + (ReadRunEntry() ?? "无"));
+
+                PortalState state = CheckPortal();
+                report.AppendLine("探测结论：" + (state.Online ? "已联网，无需认证" : "未联网"));
+                report.AppendLine("认证入口：" + (state.Portal == null ? "未取得" : state.Portal.AbsoluteUri));
+                report.AppendLine("探测证据：" + state.Evidence);
+
+                AccountSettings account = LocalData.Load();
+                report.AppendLine("已保存账号：" +
+                    (account == null || String.IsNullOrEmpty(account.UserName) ? "未保存" : account.UserName));
+                report.AppendLine("登录状态：" + String.Join("|", LocalData.ReadStatus()));
+            }
+            catch (Exception ex)
+            {
+                report.AppendLine("诊断异常：" + ex.Message);
+            }
+
+            try
+            {
+                Directory.CreateDirectory(LocalData.Folder);
+                string path = Path.Combine(LocalData.Folder, "diagnose.txt");
+                File.WriteAllText(path, report.ToString(), Encoding.UTF8);
+                LocalData.Log("诊断报告已写入 " + path);
+            }
+            catch { }
         }
     }
 
@@ -933,7 +1331,7 @@ namespace IZijinAssistant
                 FontSize = 12, Foreground = Brush("#405168"),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(2, 0, 0, 10),
-                IsChecked = BackgroundRunner.ShouldAutoStartAtLogin()
+                IsChecked = BackgroundRunner.IsAutoStartConfigured()
             };
             body.Children.Add(autoStartBox);
 
@@ -989,6 +1387,7 @@ namespace IZijinAssistant
                 LoadSavedSettings();
                 RefreshStatus();
                 statusTimer.Start();
+                StartActivationListener();
             };
             Closing += OnWindowClosing;
             Closed += delegate
@@ -1000,6 +1399,40 @@ namespace IZijinAssistant
         private void OnWindowClosing(object sender, CancelEventArgs e)
         {
             if (!allowClose) BackgroundRunner.Stop();
+        }
+
+        private void StartActivationListener()
+        {
+            Thread listener = new Thread(delegate()
+            {
+                try
+                {
+                    using (EventWaitHandle handle = new EventWaitHandle(
+                        false, EventResetMode.AutoReset, BackgroundRunner.ActivateEventName))
+                    {
+                        while (true)
+                        {
+                            if (!handle.WaitOne(60000)) continue;
+                            Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(delegate
+                            {
+                                try
+                                {
+                                    Show();
+                                    if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                                    Activate();
+                                    Topmost = true;
+                                    Topmost = false;
+                                    Focus();
+                                }
+                                catch { }
+                            }));
+                        }
+                    }
+                }
+                catch { }
+            });
+            listener.IsBackground = true;
+            listener.Start();
         }
 
         public void CloseForPreview()
