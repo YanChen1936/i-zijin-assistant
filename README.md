@@ -4,18 +4,51 @@
 
 一个很小的 Windows 桌面程序。开机自启，发现没网就自己去连、自己去认证，然后缩在托盘里不动。C# + WPF，整个程序就一个 `.cs` 文件，没引任何第三方包。
 
+## 版本
+
+当前 **v1.5.0.0**（2026-12-30）。
+
+## 更新记录
+
+### v1.5.0.0 — 把等待和省下的轮询都抠掉
+
+功能一行没改，全在抠时间和无用动作。
+
+- 连上 Wi-Fi 之后的死等 20 秒，改成 250ms 轮询链路状态，起来就走，最多等 15 秒
+- 在线巡检 180s → 25s；认证失败后的重试等待 45s → 5s。登录成功先做一次即时复核，通了就不再干等
+- 四个探测地址按实测速度重排（小米、华为的 204 排前面），单地址超时 3500ms → 1500ms，四个地址改成并发，整体预算 2600ms
+- 不再每轮无脑 `netsh wlan connect`：先看当前网络通不通，能上网就保留你自己连的那个，不折腾；真要切网有 300 秒冷却
+- 高频的 `netsh wlan show interfaces`（约 95ms 一次）换成本机网卡状态查询（约 12ms），`netsh` 只留着读 SSID 和下发连接
+- 日志时间戳精确到毫秒，关键阶段加了耗时埋点，`activity.log` 里搜 `[perf]` 能看到每段花了多久
+- 账号密码多一层内存缓存，不用每轮都解一遍 DPAPI
+
+自测（机器在线跑的）：`--diagnose` 首个探测 839ms → 128ms，稳定巡检单轮 6–67ms，`Application` 日志无报错。**「断网→切网→认证」这条分支还没在真实断网时跑到**，掉线恢复时间只是代码上的预期，等下次断网看日志里那几行 `[perf]` 才算数。
+
+### v1.4.1.0
+
+- 补回托盘图标：状态点、悬停显示状态、双击开界面、右键菜单；关窗只收起界面，后台继续跑
+- 修 150% 缩放下 UI 启动即崩的问题（`windir` 为空导致 WPF 字体缓存抛 `UriFormatException`），界面初始化出异常时降级成后台模式
+- exe 重新嵌入图标
+
+### v1.4.0.0
+
+- 自启从注册表 Run 项改成启动文件夹快捷方式，目标路径和实际 exe 不一致时自己改回来
+- 重写门户认证链路：先建会话拿 `JSESSIONID`，处理 `page expired` 与 `loginToken`，解析 JSON 回执
+- 界面和后台各一个单实例互斥量
+- 新增 `--diagnose` 只读体检
+
 ## 大概怎么跑的
 
 每一轮循环做这几件事：
 
 1. 先看时间。工作日 23:00 到早上 06:00 是断网时段，这段时间什么都不做，省得反复重连刷日志
-2. 用 `netsh wlan connect` 连 SSID，默认 `i-Zijin`，界面里能改
+2. 看当前网络能不能上网。能上就什么都不做，你手动连的那个也保持不变；上不了才用 `netsh wlan connect` 连 SSID，默认 `i-Zijin`，界面里能改。切网本身有 300 秒冷却，不会来回抽
 3. 联网检测打四个地址：微软的 `connecttest.txt`、苹果的 captive portal、小米和华为的 `generate_204`。四个都通才算通，只打一个容易被门户劫持骗过去，看着像连着网其实没认证
 4. 不通就抓门户地址：请求探测地址，从 302 的 `Location`、JS 跳转、meta refresh 里把重定向的门户 URL 捞出来（不限 80 端口，内网任意私有地址都认）
 5. 先 GET 一次门户首页，把 `JSESSIONID` 会话拿到（不建会话直接 POST，门户只会回 `page expired`）
 6. 拿到 `index.jsp?...` 那串会话参数，路径换成 `InterFace.do`、query 换成 `method=login`，POST 上去
 7. 读门户回的那段 JSON，看 `result` 和 `message`。`fail` 就把门户原话（`\uXXXX` 解码成中文）显示到界面并写日志；碰到 `page expired` 就带它给的 `loginToken` 重试一次
-8. 等一会儿，下一轮
+8. 在线就等 25 秒左右再看一眼；认证失败的话 5 秒后重试，不会一失败就干等半分钟
 
 门户是 Dr.COM 那一套，`InterFace.do?method=login`，POST 里带 `userId`、`password`、`service`、`queryString`。
 
@@ -118,7 +151,7 @@ $ref = "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFram
   iZijinAssistant.cs
 ```
 
-出来大概 56 KB。两个参数不能漏：`/win32icon` 漏了 exe 就成了空白默认图标；`/noconfig` 漏了会和 `csc.rsp` 里的默认引用撞成 CS1703。
+出来大概 60 KB（v1.5.0.0 是 61,952 字节）。两个参数不能漏：`/win32icon` 漏了 exe 就成了空白默认图标；`/noconfig` 漏了会和 `csc.rsp` 里的默认引用撞成 CS1703。
 
 托盘用的是 WinForms 的 `NotifyIcon`，所以 `System.Drawing` 和 `System.Windows.Forms` 必须显式引进来，和 WPF 混用没问题。
 

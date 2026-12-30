@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -27,8 +28,8 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyTitle("i-Zijin Campus Assistant")]
 [assembly: AssemblyProduct("i-Zijin 校园网自动认证")]
 [assembly: AssemblyDescription("Single-file Windows desktop app for i-Zijin network authentication")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace IZijinAssistant
 {
@@ -213,6 +214,26 @@ namespace IZijinAssistant
             byte[] encrypted = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
             File.WriteAllBytes(ConfigPath, encrypted);
             Array.Clear(plain, 0, plain.Length);
+            InvalidateCache();
+        }
+
+        // 账号缓存：认证循环每轮都要用账号，DPAPI 每次解密没必要重复做。
+        private static AccountSettings cachedAccount;
+        private static bool cacheLoaded;
+
+        public static AccountSettings LoadCached()
+        {
+            if (cacheLoaded) return cachedAccount;
+            try { cachedAccount = Load(); }
+            catch { cachedAccount = null; }
+            cacheLoaded = true;
+            return cachedAccount;
+        }
+
+        public static void InvalidateCache()
+        {
+            cacheLoaded = false;
+            cachedAccount = null;
         }
 
         public static AccountSettings Load()
@@ -257,9 +278,16 @@ namespace IZijinAssistant
                 Directory.CreateDirectory(Folder);
                 if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 262144)
                     File.WriteAllText(LogPath, "日志已轮换。" + Environment.NewLine, Encoding.UTF8);
-                File.AppendAllText(LogPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + message + Environment.NewLine, Encoding.UTF8);
+                File.AppendAllText(LogPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + message + Environment.NewLine, Encoding.UTF8);
             }
             catch { }
+        }
+
+        // 阶段耗时埋点：单独打一行 [perf] 阶段=xxx 耗时=123ms，方便直接 grep 出每阶段用掉多少毫秒。
+        public static void LogStage(string stage, Stopwatch watch)
+        {
+            if (watch == null) return;
+            Log("[perf] 阶段=" + stage + " 耗时=" + watch.ElapsedMilliseconds + "ms");
         }
 
         public static string[] ReadStatus()
@@ -291,13 +319,20 @@ namespace IZijinAssistant
         public const string ActivateEventName = "Local\\IZijinAssistant.Activate";
         private const string BrowserUserAgent =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+        // 探测地址按"实测速度"排序：两个 generate_204 先打（251ms/472ms），再打 839ms 与 1680ms 的地址。
         private static readonly string[] ProbeUrls = new[]
         {
-            "http://www.msftconnecttest.com/connecttest.txt",
-            "http://captive.apple.com/hotspot-detect.html",
             "http://connect.rom.miui.com/generate_204",
-            "http://connectivitycheck.platform.hicloud.com/generate_204"
+            "http://connectivitycheck.platform.hicloud.com/generate_204",
+            "http://www.msftconnecttest.com/connecttest.txt",
+            "http://captive.apple.com/hotspot-detect.html"
         };
+
+        // 切换校园网后的冷却时间、在线巡检间隔、失败重试间隔（毫秒级可调）
+        private const int SwitchCooldownSeconds = 300;
+        private const int ActiveCheckIntervalMs = 25000;
+        private const int RetryCheckIntervalMs = 5000;
+        private static DateTime lastSwitchUtc = DateTime.MinValue;
 
         public static bool ShouldAutoStartAtLogin()
         {
@@ -603,7 +638,7 @@ namespace IZijinAssistant
                         continue;
                     }
 
-                    AccountSettings saved = LocalData.Load();
+                    AccountSettings saved = LocalData.LoadCached();
                     if (saved == null || String.IsNullOrWhiteSpace(saved.UserName) || String.IsNullOrEmpty(saved.Password))
                     {
                         Report(ref lastState, "idle", "请先打开程序填写校园网账号和密码");
@@ -614,6 +649,14 @@ namespace IZijinAssistant
                     string ssid = GetSsid();
                     if (!String.Equals(ssid, "i-Zijin", StringComparison.OrdinalIgnoreCase))
                     {
+                        // 尊重用户手动连接：当前这张网已经能上网，就不抢，也不再反复切。
+                        if (IsOnlineQuick("当前网络可用性判断"))
+                        {
+                            Report(ref lastState, "active", "当前网络（" + (String.IsNullOrEmpty(ssid) ? "未知" : ssid) + "）可正常上网，已保留你的手动连接");
+                            if (stop.WaitOne(ActiveCheckIntervalMs)) break;
+                            continue;
+                        }
+
                         string profile = FindCampusProfile();
                         if (String.IsNullOrEmpty(profile))
                         {
@@ -622,14 +665,34 @@ namespace IZijinAssistant
                             continue;
                         }
 
+                        // 冷却：切过一次校园网后 5 分钟内不重复抢网，避免反复切断用户刚连上的网络。
+                        if (lastSwitchUtc != DateTime.MinValue &&
+                            (DateTime.UtcNow - lastSwitchUtc).TotalSeconds < SwitchCooldownSeconds)
+                        {
+                            int remain = SwitchCooldownSeconds - (int)(DateTime.UtcNow - lastSwitchUtc).TotalSeconds;
+                            if (remain < 1) remain = 1;
+                            Report(ref lastState, "waiting", "已切过一次校园网，" + remain + " 秒后再尝试，先保留当前网络");
+                            if (stop.WaitOne(15000)) break;
+                            continue;
+                        }
+
                         Report(ref lastState, "connecting", "正在自动连接 i-Zijin");
+                        Stopwatch connectWatch = Stopwatch.StartNew();
                         int connectExitCode;
                         ExecuteNetsh("wlan connect name=\"" + profile + "\" ssid=\"i-Zijin\"", out connectExitCode);
+                        LocalData.LogStage("netsh 连接下发", connectWatch);
+                        lastSwitchUtc = DateTime.UtcNow;
                         if (connectExitCode != 0)
+                        {
                             Report(ref lastState, "error", "自动连接失败，请检查 Windows 中保存的 i-Zijin 配置");
-                        else
-                            Report(ref lastState, "connecting", "正在连接 i-Zijin，连上后自动认证");
-                        if (stop.WaitOne(20000)) break;
+                            if (stop.WaitOne(20000)) break;
+                            continue;
+                        }
+
+                        // 就绪轮询：每 250ms 看一次链路，命中立刻进入认证，替代原来无脑等满 20 秒。
+                        Report(ref lastState, "connecting", "正在连接 i-Zijin，连上后自动认证");
+                        if (!WaitForCampusReady(stop))
+                            Report(ref lastState, "connecting", "i-Zijin 尚未就绪，稍后继续尝试");
                         continue;
                     }
 
@@ -638,21 +701,27 @@ namespace IZijinAssistant
                     if (result.Online)
                     {
                         Report(ref lastState, "active", "网络已连接，可以正常访问互联网");
-                        if (stop.WaitOne(180000)) break;
+                        if (stop.WaitOne(ActiveCheckIntervalMs)) break;
                         continue;
                     }
 
                     if (result.Portal != null && !String.IsNullOrWhiteSpace(result.Portal.Query))
                     {
+                        Stopwatch loginWatch = Stopwatch.StartNew();
                         string loginResult = SubmitLogin(result.Portal);
-                        Report(ref lastState, "pending", loginResult);
+                        LocalData.LogStage("门户登录", loginWatch);
+                        // 登录成功后立刻用一次 204 复核，不再等 45 秒才敢确认。
+                        if (loginResult.StartsWith("认证已通过", StringComparison.Ordinal) && IsOnlineQuick("登录后即时复核"))
+                            Report(ref lastState, "active", "网络已连接，可以正常访问互联网");
+                        else
+                            Report(ref lastState, "pending", loginResult);
                     }
                     else
                     {
                         string detail = "未取得当前认证链接；可点击“打开认证页面”重新检测";
                         Report(ref lastState, "waiting", detail);
                     }
-                    if (stop.WaitOne(45000)) break;
+                    if (stop.WaitOne(RetryCheckIntervalMs)) break;
                 }
                 LocalData.Status("idle", "自动认证已停止");
             }
@@ -784,6 +853,55 @@ namespace IZijinAssistant
             public string Evidence = String.Empty;
         }
 
+        // 就绪轮询：链路一起来就走了，最多等 15 秒；250ms 粒度、纯托管查询，不再 spawn 进程。
+        private static bool WaitForCampusReady(EventWaitHandle stop)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            bool linkSeen = false;
+            while (watch.ElapsedMilliseconds < 15000)
+            {
+                if (stop.WaitOne(250)) return false;
+                if (!HasWirelessLink()) continue;
+                if (!linkSeen)
+                {
+                    LocalData.LogStage("Wi-Fi 链路就绪", watch);
+                    linkSeen = true;
+                }
+                string ssid = GetSsid();
+                if (String.Equals(ssid, "i-Zijin", StringComparison.OrdinalIgnoreCase))
+                {
+                    LocalData.LogStage("Wi-Fi 关联到 i-Zijin", watch);
+                    return true;
+                }
+            }
+            LocalData.LogStage("Wi-Fi 就绪等待超时", watch);
+            return false;
+        }
+
+        // 纯托管链路检测：无线网卡 Up 且有 IPv4 地址与网关（约 1-3ms），替代每次 116ms 的 netsh 进程。
+        private static bool HasWirelessLink()
+        {
+            try
+            {
+                NetworkInterface[] list = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < list.Length; i++)
+                {
+                    NetworkInterface ni = list[i];
+                    if (ni.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props == null || props.GatewayAddresses.Count == 0) continue;
+                    foreach (UnicastIPAddressInformation address in props.UnicastAddresses)
+                    {
+                        if (address.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !IPAddress.IsLoopback(address.Address)) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private sealed class LoginOutcome
         {
             public bool Success;
@@ -793,6 +911,163 @@ namespace IZijinAssistant
         }
 
         private static PortalState CheckPortal()
+        {
+            // 并发探测：4 个地址同时打，谁先给出结论就用谁；单请求 1.5 秒超时，整体预算 2.6 秒。
+            // 注意：WaitHandle.WaitAll 在 STA 线程（--diagnose 走的就是 STA）会抛异常，这里用单个事件做汇合。
+            Stopwatch cycle = Stopwatch.StartNew();
+            int count = ProbeUrls.Length;
+            PortalState[] results = new PortalState[count];
+            ManualResetEvent done = new ManualResetEvent(false);
+            int remaining = count;
+            for (int i = 0; i < count; i++)
+            {
+                int index = i;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        PortalState state = ProbeOne(ProbeUrls[index]);
+                        results[index] = state;
+                        if (state != null && (state.Online || (state.Portal != null && HasSessionQuery(state.Portal))))
+                            try { done.Set(); } catch { }
+                    }
+                    catch (Exception ex)
+                    {
+                        results[index] = new PortalState
+                        {
+                            Evidence = ProbeUrls[index] + " 探测异常（" + Compact(ex.Message, 40) + "）；"
+                        };
+                    }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref remaining) == 0)
+                            try { done.Set(); } catch { }
+                    }
+                });
+            }
+            try { done.WaitOne(2600); }
+            catch { }
+            try { done.Close(); } catch { }
+
+            StringBuilder evidence = new StringBuilder();
+            Uri fallback = null;
+            for (int i = 0; i < count; i++)
+            {
+                PortalState item = results[i];
+                if (item == null)
+                {
+                    evidence.Append(ProbeUrls[i] + " 未在预算内返回；");
+                    continue;
+                }
+                if (item.Online)
+                {
+                    LocalData.LogStage("门户探测-在线命中（" + ShortProbeName(ProbeUrls[i]) + "）", cycle);
+                    return item;
+                }
+                if (item.Portal != null && HasSessionQuery(item.Portal))
+                {
+                    LocalData.LogStage("门户探测-取得认证入口", cycle);
+                    return item;
+                }
+                if (item.Portal != null && fallback == null) fallback = item.Portal;
+                if (!String.IsNullOrEmpty(item.Evidence)) evidence.Append(item.Evidence);
+            }
+            LocalData.LogStage("门户探测-未取得入口", cycle);
+            return new PortalState { Portal = fallback, Evidence = evidence.ToString() };
+        }
+
+        private static string ShortProbeName(string url)
+        {
+            try
+            {
+                Uri uri = new Uri(url);
+                return uri.Host;
+            }
+            catch { return url; }
+        }
+
+        // 单地址探测：与原顺序实现等价，把"继续下一个地址"改成本地址自己给结论。
+        private static PortalState ProbeOne(string url)
+        {
+            HttpWebRequest request = null;
+            HttpWebResponse response = null;
+            StringBuilder evidence = new StringBuilder();
+            Uri fallback = null;
+            try
+            {
+                request = (HttpWebRequest)WebRequest.Create(url);
+                request.Method = "GET";
+                request.AllowAutoRedirect = false;
+                request.Proxy = null;
+                request.Timeout = 1500;
+                request.ReadWriteTimeout = 1500;
+                request.UserAgent = BrowserUserAgent;
+                try { response = (HttpWebResponse)request.GetResponse(); }
+                catch (WebException ex) { response = ex.Response as HttpWebResponse; }
+                if (response == null)
+                    return new PortalState { Evidence = url + " 无响应；" };
+
+                int status = (int)response.StatusCode;
+                if (status == 204)
+                    return new PortalState { Online = true, Evidence = ShortProbeName(url) + " 返回 204" };
+
+                Uri baseUri = request.RequestUri;
+                string location = response.Headers[HttpResponseHeader.Location];
+                Uri candidate = MakePortalCandidate(location, baseUri);
+                if (candidate != null && HasSessionQuery(candidate))
+                    return new PortalState
+                    {
+                        Portal = candidate,
+                        Evidence = url + " 返回 HTTP " + status + " → " + candidate.AbsoluteUri
+                    };
+
+                if (status == 200)
+                {
+                    string body = ReadBody(response);
+                    if (IsExpectedProbeResponse(url, body))
+                        return new PortalState { Online = true, Evidence = ShortProbeName(url) + " 探测页内容正常" };
+
+                    candidate = FindPortalInBody(body, baseUri);
+                    if (candidate != null)
+                        return new PortalState
+                        {
+                            Portal = candidate,
+                            Evidence = url + " 返回 200，页面内入口 → " + candidate.AbsoluteUri
+                        };
+
+                    evidence.Append(url + " 返回 200 但页面里没有可用入口（" + Compact(body, 60) + "）；");
+                }
+                else
+                {
+                    if (candidate != null) fallback = candidate;
+                    evidence.Append(url + " 返回 HTTP " + status +
+                        (String.IsNullOrEmpty(location) ? String.Empty : " → " + Compact(location, 80)) + "；");
+                }
+
+                return new PortalState { Portal = fallback, Evidence = evidence.ToString() };
+            }
+            finally
+            {
+                if (response != null) response.Close();
+            }
+        }
+
+        // 快速在线判定：只打最快的那个 generate_204，用于"当前网络能不能上网"的即时判断。
+        private static bool IsOnlineQuick(string label)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            bool online = false;
+            try
+            {
+                PortalState state = ProbeOne(ProbeUrls[0]);
+                online = state != null && state.Online;
+            }
+            catch { }
+            LocalData.LogStage(label, watch);
+            return online;
+        }
+
+        private static PortalState CheckPortalSequential()
         {
             StringBuilder evidence = new StringBuilder();
             Uri fallback = null;
@@ -1009,7 +1284,7 @@ namespace IZijinAssistant
         {
             try
             {
-                AccountSettings account = LocalData.Load();
+                AccountSettings account = LocalData.LoadCached();
                 if (account == null || String.IsNullOrWhiteSpace(account.UserName) || String.IsNullOrEmpty(account.Password))
                     return "找到了认证入口，但账号设置不可用；请重新保存账号和密码";
                 if (!IsPrivateAddress(portal)) return "认证入口地址无效，等待下次检测";
